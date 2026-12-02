@@ -1,6 +1,6 @@
 # Academic Work
 
-Selected projects, reports, and papers from my B.S. in Applied Artificial Intelligence (Data Science minor) at **Wentworth Institute of Technology**.
+Selected projects, reports, and papers from my B.S. in Applied Artificial Intelligence at **Wentworth Institute of Technology**.
 
 Each project has its own README with the question, method, key results, and how to run it. Every report includes the full R Markdown source and data so the results can be reproduced.
 
