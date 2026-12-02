@@ -1,0 +1,129 @@
+---
+title: "Project #1: Forecasting Monthly Bluebikes Ridership in Boston"
+author: "Kaden Landry"
+date: "October 2026"
+output: pdf_document
+---
+
+# Introduction
+
+For this project I picked Bluebikes, the bike share system in Boston. There are stations all over the city, and I wanted to see how much ridership changes over the year and if it is still growing.
+
+The data comes from the Bluebikes System Data page (bluebikes.com/system-data). They post a file every month with every trip taken. I used a script to count up the trips for each day and save them into one CSV file. For this report I added the days up into **monthly totals**, from January 2015 to September 2026. That gives 141 months.
+
+**Questions:**
+
+1. What does the seasonal pattern look like, and which months are the busiest?
+2. Is ridership going up over time?
+3. How well can a simple seasonal means model predict the last two years?
+
+```{r, Echo = FALSE, Message = FALSE, Warning = FALSE, Results = 'Hide'}
+library(TSA)
+```
+
+```{R, Echo = FALSE}
+daily <- read.csv("data/bluebikes_daily.csv")
+daily$month <- substr(daily$date, 1, 7)
+monthly <- aggregate(trips ~ month, data = daily, FUN = sum)
+
+trips <- ts(monthly$trips, start = c(2015,1), frequency = 12)
+```
+
+# Plot of the Data
+
+```{r echo = FALSE}
+plot(trips, type = "o", ylab = "Number of Trips", xlab = "Year", main = "Monthly Bluebikes Trips (2015-2026)")
+```
+
+Ridership goes up over time. A busy month in 2015 had around 175,000 trips, and now busy months are close to 590,000. There's also a clear season pattern. Trips are low in the winter, climb in the spring, and peak around August and September more than likely due to College students moving back in for the Fall semester. The swings get bigger as the trips grow. There's also a noticeable drop in spring 2020 from COVID. Since the mean and variance both change over time, this series is not stationary as is.
+
+# Making it Stationary
+
+To fix this I took the log, then a seasonal difference (lag 12). This compares each month to the same month the year before, so it removes the seasonal pattern and most of the trend.
+
+```{r echo = FALSE}
+yearly_change <- diff(log(trips), lag = 12)
+plot(yearly_change, type = "o", ylab = "Change from Last Year", xlab = "Year", main = "Seasonal Difference of Log(Trips)")
+abline(h=0, col="red")
+```
+
+Now the series bounces around a steady level with a fairly even spread, so it looks approximately stationary. The biggest outlier is 2020, when COVID dropped ridership and 2021 bounced back the year after.
+
+# ACF
+
+```{r echo = FALSE}
+acf(as.numeric(yearly_change), lag.max = 24, main = "ACF of Seasonal Differnce of log(Trips)")
+```
+
+The ACF starts high at lag 1 (around 0.6) and then dies down quickly. By lag 3 it's mostly inside the blue lines. A slow decay like this, instead of a harsh cutoff suggests an **AR** model better than an MA model. Since the drop off happens after lag 1, and **AR(1)** looks like a good choice. This makes sense for ridership because a busy month is usually followed by another busy month. There is also a small negative spike near lag 12, which is probably just the leftover seasonal effect.
+
+# Seasonal Means Model
+
+The season means model gives each month its own average. I also added a linear time trend since ridership grows over time. January is the baseline, so each month's coefficient is how many more trips that month has than January.
+
+```{r}
+month <- season(trips)
+t <- as.numeric(time(trips))
+
+model <- lm(trips ~ month + t)
+summary(model)
+```
+
+The coefficient on `t` is about 31,600. That means the ridership goes up by about 31,600 trips per month each year. The p-value is basically 0, so the trend is significant. February (p = 0.75) and December (p = 0.63) are not significant, so the three winter months are about the same. Every month from March to November has significantly more trips than January. The biggest coefficients are July, August, and September at about 272,000 more trips than January. That lines up with nicer weather and students coming back to school in the fall. The R-squared is about 0.89, so the model explains around 89% of the variation in monthly trips.
+
+# Prediction for the Next 12 Months
+```{r echo = FALSE}
+future_months <- factor(c("October", "November", "December", "January", "February",
+                          "March", "April", "May", "June", "July", "August", "September"),
+                        levels = levels(month))
+future_t <- max(t) + (1:12) / 12
+pred <- predict(model, newdata = data.frame(month = future_months, t = future_t), interval = "prediction", level = 0.95)
+
+plot(t, trips, type = "o", xlim = c(2015, 2028), ylim = c(0,800000), ylab = "Number of Trips", xlab = "Year", main = "Forecast with 95% Prediction Interval")
+lines(future_t, pred[,"fit"], col = "red", type = "o")
+lines(future_t, pred[, "lwr"], col = "blue", lty = 2)
+lines(future_t, pred[,"upr"], col = "blue", lty = 2)
+legend("topleft", legend = c("Observed", "Predicted", "95% Interval"), col = c("black", "red", "blue"), lty = c(1,1,2))
+
+```
+
+The forecast follows the same seasonal shape, low in the winter and high in late summer. The 95% interval is about 112,000 trips above and below the prediction. One thing that stands out is the winter forecast is around 290,000 to 300,000 trips, but the last two Januarys only had about 150,000 to 160,000. So the model is probably guessing too high for the winter.
+
+# Training and Test Data
+
+I used everything up to September 2024 as training data and the last 24 months as test data.
+
+```{r}
+train <- window(trips, end = c(2024,9))
+test <- window(trips, start = c(2024,10))
+
+train_month <- season(train)
+train_t <- as.numeric(time(train))
+train_model <- lm(trips ~ month + t, data = data.frame(trips = as.numeric(train), month = train_month, t = train_t))
+test_pred <- predict(train_model, newdata = data.frame(month = season(test), t = as.numeric(time(test))))
+
+mse <- mean((test-test_pred)^2)
+mse
+sqrt(mse)
+```
+
+```{r echo = FALSE}
+plot(as.numeric(time(test)), test, type = "o", ylim = c(0,750000), ylab = "Number of Trips", xlab = "Year", main = "Test Data vs. Predicted")
+lines(as.numeric(time(test)), test_pred, col = "red", type = "o")
+legend("topleft", legend = c("Actual", "Prediction"), col = c("black", "red"), lty = 1)
+```
+
+The test MSE is about 5.1 billion. That number is giant because the errors are squared so taking the square root gives about 71,000 trips. So the predictions are off by around 71,000 trips a month on average. The model gets the shape of each year right. But it predicts too high in the winter and too low in the summers. This goes back to the first plot, where the seasonal swings got bigger as ridership grew. The model uses the same swing size for every year, so it can't keep up with how big that gap between summer and winter is now.
+
+# Conclusion
+
+Bluebikes ridership has a strong season pattern that peaks in July through September and bottoms out from December to February. Ridership has also grown a lot since 2015, by about 31,600 trips per month each year according to the model. After a log and seasonal difference, the series looks approximately stationary, and its ACF points to an AR(1) model.
+
+The seasonal means model with a linear trend fit the data well (R-squared of about 0.89) and predictedd the general shape of the test data. Its biggest weakness is that it uses the same seasonal swing for every year, so it guesses to high in the winters and too low in the summers. It also doesn't account for COVID or weather, which both clearly affect how many people ride. A better next step would be fitting an AR(1) or ARIMA model to the stationary series.
+
+# References
+1. Bluebikes System Data. https://bluebikes.com/system-data
+
+# Disclaimer
+
+The data collection script that combined all the monthly data into a single csv file was created with the help of Claude Opus 5.5 (Anthropic). The scrip downloads the monthly Bluebikes trip history files and combines them into a single CSV file of daily trip counts, which was then used for all the analysis in this report. I ran the script myself and checked the output before using it. In addition Opus 5.5 was utilized for quality of life additions to graphs such as the legends and supported in finding proper syntax for the future predictions section. All outputs from the model were analyzes, interpreted and written by myself and was used as a information tool.

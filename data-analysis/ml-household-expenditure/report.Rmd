@@ -1,0 +1,662 @@
+---
+title: "Predicting Household Expenditure"
+author: "Kaden Landry"
+date: "April 2026"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  word_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_width: 7
+    fig_height: 5
+---
+# Question 1. Predicting Annual Healthcare Spending
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+
+library(doParallel)
+library(foreach)
+library(parallel)
+library(car)
+library(caret)
+library(class)
+library(tree)
+library(ranger) # Replacement for randomForest for speed purposes
+library(e1071) # Used for Radial SVM models
+library(LiblineaR) # Used for linear SVM
+library(stats)
+
+
+num_cores <- detectCores() - 1
+cl <- makePSOCKcluster(num_cores)
+registerDoParallel(cl)
+```
+
+## Data Setup and Train/Test Split
+Used to load the csv, set a static seed so it can reproduce the same results for others, then picks a random 25% of the data and splits it into the testing and training data sets. 
+```{r}
+projectData <- read.csv("data/projectData.csv")
+
+# Provided code to convert categorical variables to factors
+projectData$urbrur <- as.factor(projectData$urbrur)
+projectData$statocc <- as.factor(projectData$statocc)
+projectData$floor <- as.factor(projectData$floor)
+projectData$walls <- as.factor(projectData$walls)
+projectData$roof <- as.factor(projectData$roof)
+projectData$electricity <- as.factor(projectData$electricity)
+projectData$cook_fuel <- as.factor(projectData$cook_fuel)
+projectData$phone <- as.factor(projectData$phone)
+projectData$cell <- as.factor(projectData$cell)
+projectData$car <- as.factor(projectData$car)
+projectData$bicycle <- as.factor(projectData$bicycle)
+projectData$motorcycle <- as.factor(projectData$motorcycle)
+projectData$refrigerator <- as.factor(projectData$refrigerator)
+projectData$tv <- as.factor(projectData$tv)
+projectData$radio <- as.factor(projectData$radio)
+projectData$bank <- as.factor(projectData$bank)
+
+set.seed(00432571) # Used my WIT ID Number to reproduce
+test_idx <- sample(1:nrow(projectData), size = floor(0.25 * nrow(projectData))) # Picks random 25% for testing
+projectData.test <- projectData[test_idx,]
+projectData.train <- projectData[-test_idx,]
+summary(projectData)
+```
+
+## Null Model
+```{r}
+null_pred <- rep(mean(projectData.train$exp_06), nrow(projectData.test))
+null_mse <- mean((projectData.test$exp_06 - null_pred) ^2)
+null_rmse <- sqrt(null_mse)
+cat("Null Model RMSE:", round(null_rmse,2), "\n")
+```
+The Null Model serves as a baseline for comparison. It makes no use of any predictor variables, instead simply predicts the average healthcare spending from the training data for every household. This produced a test RMSE of **$240.00**, meaning the average prediction error was $240 per household per year. Every real model in this report should outperform this baseline. If a model cannot beat a simple average, it has learned nothing useful from the data.
+
+## Linear Regression
+```{r}
+lm_model <- lm(exp_06 ~ ., data = projectData.train)
+lm_pred <- predict(lm_model, newdata = projectData.test)
+lm_rmse <- sqrt(mean((projectData.test$exp_06 - lm_pred)^2))
+cat("Linear Regression Test RMSE:", round(lm_rmse, 2), "\n")
+
+summary(lm_model)
+
+# VIF check for multicollinearity among the numeric predictors
+vif(lm_model)
+
+train_control <- trainControl(
+  method = "cv",
+  number = 10,
+  allowParallel = TRUE
+)
+
+# Train Final Model
+lm_cv_model <- train(
+  exp_06 ~ .,
+  data = projectData.train,
+  method = "lm",
+  trControl = train_control
+)
+
+cv_rmse <- lm_cv_model$results$RMSE
+cv_mse  <- cv_rmse^2
+cat("10-Fold CV MSE:", round(cv_mse, 2), "\n")
+cat("10-Fold CV RMSE:", round(cv_rmse, 2), "\n")
+
+coef(lm_model)
+```
+A multiple linear regression model was fit using all 31 available predictors. After encoding the categorical variables as factors, the model included 52 total terms. The general form of the model is:
+
+$$\widehat{exp\_06} = \beta_0 + \beta_1(x_1) + \beta_2(x_2) + \cdots + \beta_k(x_k)$$
+
+Using the estimated coefficients, the equation with the most influential predictors is:
+
+$$
+\begin{aligned}
+\widehat{exp\_06} = {} & -88.62 + 56.89(\text{Urban}) + 15.37(\text{bedrooms}) + 68.66(\text{car}) \\
+& + 72.40(\text{electricity}) - 51.87(\text{refrigerator}) + 0.030(\text{exp\_01}) \\
+& - 0.248(\text{exp\_11}) + 0.120(\text{exp\_08}) + 49.39(\text{cook\_fuel\_Gas}) + \cdots
+\end{aligned}
+$$
+For example, a household in an urban area with electricity access and a car would be predicted to spend roughly $197 more on healthcare per year than a comparable rural household without those features, all else held equal.
+
+The model explained **90.85% of the variance** in healthcare spending ($R^2$ = 0.9085). The overall model was statistically significant (F-statistic = 1136, p-value < 2.2e-16), meaning the predictors collectively explain far more than chance along would. A p-value this small means the probability of seeing these results by random chance is essentially impossible (near zero).
+
+The most statistically significant predictors (p < 0.001) were urban location (+\$56.89), electricity access (+\$72.40), car ownership (+\$68.66), refrigerator ownership (-\$51.87), number of bedrooms (+\$15.37), and several spending categories including food (exp_01), communication (exp_08), and catering (exp_11). Refrigerator ownership being associated with *lower* healthcare spending is an interesting find, most likely explained by better food storage supporting a healthier diet, thus reducing annual medical costs.
+
+Multicollinearity was checked using Variance Inflation Factors (VIF). All predictors scores below 5.1, with clothing spending (exp_03) being the only variable near the threshold. This means the predictors are not problematically correlated with each other, and the coefficient estimates are reliable.
+
+To validate the model, 10-fold cross-validation was performed on the training data. This splits the training data into 10 groups, trains on 9 of them, tests on the remaining one, and repeats. The CV RMSE was **\$73.15**, nearly identical to the test RMSE of **\$73.54**. This close match means the model is not overfitting and is performing similarly on data it has never seen as it does during training. Compared to the Null model baseline of \$240.00, this is a reduction in error of **\$166.46 (69%)**.
+
+## Decision Tree
+```{r}
+# Create initial Decision Tree
+tree_model <- tree(exp_06 ~ ., data = projectData.train)
+summary(tree_model)
+plot(tree_model, main = "Full Regression Tree: Healthcare Spending")
+text(tree_model, pretty = 0)
+
+# Cross-Validation to find best size
+set.seed(00432571)
+cv_tree <- cv.tree(tree_model)
+plot(cv_tree$size, cv_tree$dev, type = "b",
+     xlab = "Tree Size",
+     ylab = "CV Deviance",
+     main = "CV for Pruning Decision Tree")
+
+# Picks best tree within one standard error to avoid over fitting of tree size
+min_dev <- min(cv_tree$dev)
+threshold <- min_dev * 1.01 # Within 1% of the best
+good_sizes <- cv_tree$size[cv_tree$dev <= threshold]
+best_size <- min(good_sizes)
+
+cat("Minimum CV deviance at size:", cv_tree$size[which.min(cv_tree$dev)], "\n")
+cat("Chosen size (simplest near-optimal):", best_size, "\n")
+
+# Makes pruned tree on best size
+pruned_tree <- prune.tree(tree_model, best = best_size)
+plot(pruned_tree, main = "Pruned Regression Tree: Healthcare Spending")
+text(pruned_tree, pretty = 0)
+
+tree_pred <- predict(pruned_tree, newdata = projectData.test)
+tree_rmse <- sqrt(mean((projectData.test$exp_06 - tree_pred)^2))
+cat("Pruned Tree Test RMSE:", round(tree_rmse, 2),"\n")
+```
+A regression decision tree was fit to predict healthcare spending. A decision tree works by repeatedly splitting the data on the predictor that best reduces prediction error at each step, creating a structure similar to a flowchart that ends in predictions at the terminal nodes (leaves).
+
+The full unpruned tree used 6 variables: recreation spending (exp_09), housing spending (exp_04), communication spending (exp_08), furnishing spending (exp_05), cooking fuel type, and food spending (exp_01). This created a total of 10 terminal nodes. These are the variables the tree found most useful for partitioning healthcare spending.
+
+To avoid overfitting, cross-validation was used to find the optimal tree size. The CV deviance curve was evaluated and a 1% threshold rule was applied, picking the simplest tree within 1% of the minimum CV error. This is consistent with the bias variance tradeoff which is a simpler model that performs nearly as well on CV and will fit better to new data. The optimal size was confirmed to be **10 terminal nodes**.
+
+The pruned tree achieved a test RMSE of **\$119.13**. This is weaker than the other models, which is expected. A single tree with 10 leaves can only make 10 distinct predictions regardless of the input. This is the limitation of a single decision tree. Its value here is the visual interpretability since it's splits show clearly which spending categories most directly determine healthcare spending, rather than raw predictive power. Compared to the Null Model, error was reduced by **\$120.87 (50%)**.
+
+## Random Forest
+```{r}
+p <- ncol(projectData.train) - 1
+mtry_vals <- seq(2, min(20,p), by = 2)
+
+# Multi Threading process to find best Out of bag error for mtry values
+oob_errors <- foreach(i = seq_along(mtry_vals),
+                      .combine = c,
+                      .packages = "ranger") %dopar% {
+  rf_temp <- ranger(
+    exp_06 ~ .,
+    data = projectData.train,
+    mtry = mtry_vals[i],
+    num.trees = 200,
+    num.threads = 1,
+    seed = 00432571
+  )
+  rf_temp$prediction.error
+  }
+
+# Plot to show OOB MSE for each mtry
+plot(mtry_vals, oob_errors, type = "b",
+     xlab = "mtry (# predictors considered at each split)",
+     ylab = "OOB MSE",
+     main = "Tuning Random Forest: OOB Error vs mtry")
+
+best_mtry <- mtry_vals[which.min(oob_errors)]
+cat("Default sqrt(p) mtry would be:", round(sqrt(p)), "\n")
+cat("Best mtry from OOB search:", best_mtry, "\n")
+
+# Does final model on best mtry value
+rf_model <- ranger(
+  exp_06 ~ .,
+  data = projectData.train,
+  mtry = best_mtry,
+  num.trees = 500,
+  importance = "impurity",
+  num.threads = detectCores() - 1,
+  seed = 00432571)
+
+# Importance of variables and plots top 15
+importance_vals <- rf_model$variable.importance
+barplot(sort(importance_vals, decreasing = TRUE)[1:15],
+        las = 2,
+        main = "Variable Importance: Healthcare Spending (Top 15)",
+        ylab = "Impurity Reduction",
+        cex.names = 0.75)
+
+rf_pred <- predict(rf_model, data = projectData.test)$predictions
+rf_mse  <- mean((projectData.test$exp_06 - rf_pred)^2)
+rf_rmse <- sqrt(rf_mse)
+cat("Random Forest Test RMSE:", round(rf_rmse, 2), "\n")
+stopCluster(cl)
+registerDoSEQ()
+```
+Random Forest builds hundreds of decision trees on different random samples of the training data, then averages their predictions. Each tree also only considers a random subset of predictors at each split. The controlled randomness prevents any one tree from overfitting and produces a much more accurate combined prediction than any single tree could achieve.
+
+Due to the size of this dataset, the standard `randomForest` R library was replaced with the `ranger` library. Ranger is a C++ implementation of the same algorithm with native multi-threading support, reducing computation time from over two minutes to roughly 15 seconds on the same hardware.
+
+The key tuning parameter for a random forest is `mtry` which is the number of predictors randomly considered at each split. The default rule of thumb is the square root of the total number of predictors, which would give an mtry of 6 here. Rather than assuming this default is the best, a tuning search was ran across mtry values from 2 to 20. Each value was tested using Out-of-Bag (OOB) error where each tree is tested on the roughly one third of training observations it was not trained on. This gives a reliable estimate of prediction error without needing a separate validation set.
+
+The best mtry found was **20**, significantly higher than the default 6. This suggests that for this dataset, considering more predictors at each split leads to better trees. The final model was trained with 500 trees using mtry = 20.
+
+The variable importance plot shows which predictors contributed most to reducing the prediction error across all 500 trees. The top variables were the spending category variables (exp_01, exp_08, exp_09, exp_11), consistent with what linear regression also identified as significant.
+
+The Random Forest achieved a test RMSE of **\$61.65**, becoming the best result of all models tested. Compared to the Null Model, this is a reduction in error of **\$178.35 (74%)**. The large improvement over the single Decision Tree (\$119.13) demonstrates exactly why combinations of trees outperform individual ones.
+
+
+## Support Vector Machine: SVM
+```{r}
+# Sets up training/testing sets of numeric values
+numeric_cols <- sapply(projectData.train, is.numeric)
+train_numeric <- projectData.train[, numeric_cols]
+train_numeric <- train_numeric[, !names(train_numeric) %in% c("exp_06", "X")]
+test_numeric <- projectData.test[, numeric_cols]
+test_numeric <- test_numeric[, !names(test_numeric) %in% c("exp_06", "X")]
+
+pca_fit <- prcomp(train_numeric, scale = TRUE)
+# Plot to show how much variance each component explains
+var_explained <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+
+plot(cumsum(var_explained), type = "b",
+     xlab = "Number of Principal Components",
+     ylab = "Cumulative Variance Explained",
+     main = "PCA: Cumulative Variance Explained")
+abline(h = 0.90, col = "red", lty = 2) # 90% threshold line
+abline(h = 0.95, col = "blue", lty = 2)
+legend("bottomright",
+       legend = c("90% threshold", "95% threshold"),
+       col = c("red", "blue"), lty = 2)
+
+n_components <- which(cumsum(var_explained) >= 0.90)[1]
+cat("Components needed for 90% variance:", n_components,"\n")
+
+# Sets up information into Matrix's as required by LiblineaR
+train_pca_mat <- as.matrix(pca_fit$x[, 1:n_components])
+test_pca_mat <- as.matrix(predict(pca_fit, test_numeric)[, 1:n_components])
+train_response <- projectData.train$exp_06
+test_response <- projectData.test$exp_06
+
+suggested_cost <- heuristicC(train_pca_mat)
+cat("Heuristic suggested cost:", round(suggested_cost, 4), "\n")
+
+cost_vals <- suggested_cost * c(0.01, 0.1, 1, 10, 100)
+cv_errors <- numeric(length(cost_vals))
+
+# Trains on different costs to find lowest MSE
+for (i in seq_along(cost_vals)) {
+  cv_errors[i] <- LiblineaR(
+    data    = train_pca_mat,
+    target  = train_response,
+    type    = 11,
+    cost    = cost_vals[i],
+    svr_eps = 0.1,
+    cross   = 5
+  )
+}
+
+plot(log10(cost_vals), cv_errors, type = "b",
+     xlab = "log10(Cost)",
+     ylab = "5-Fold CV MSE",
+     main = "LiblineaR: Tuning Cost Parameter")
+
+best_cost_linear <- cost_vals[which.min(cv_errors)]
+cat("Best linear SVM cost:", round(best_cost_linear, 4),"\n")
+
+# Creates final model based on best linear svm cost
+svm_linear_fit <- LiblineaR(
+  data = train_pca_mat,
+  target = train_response,
+  type = 11,
+  cost = best_cost_linear,
+  svr_eps = 0.1
+)
+
+svm_linear_pred <- predict(svm_linear_fit, test_pca_mat)$predictions
+svm_linear_rmse <- sqrt(mean((test_response - svm_linear_pred)^2))
+cat("Linear SVM (LiblineaR) Test RMSE:", round(svm_linear_rmse,2),"\n")
+
+
+# Radial SVM
+train_pca_df <- as.data.frame(train_pca_mat)
+train_pca_df$exp_06 <- train_response
+test_pca_df <- as.data.frame(test_pca_mat)
+
+set.seed(00432571)
+svm_radial_tune <- tune(svm,
+                        exp_06 ~ .,
+                        data = train_pca_df,
+                        kernel = "radial",
+                        ranges = list(
+                          cost = c(10,100),
+                          gamma = c(0.01,0.1)
+                        ),
+                        tunecontrol = tune.control(sampling = "cross", cross = 3))
+
+cat("Best radial cost:", svm_radial_tune$best.parameters$cost,"\n")
+cat("Best radial gamma:", svm_radial_tune$best.parameters$gamma,"\n")
+
+svm_radial_pred <- predict(svm_radial_tune$best.model, newdata = test_pca_df)
+svm_radial_rmse <- sqrt(mean((test_response - svm_radial_pred)^2))
+cat("Radial SVM (e1071) Test RMSE:", round(svm_radial_rmse, 2),"\n")
+```
+Support Vector Machines find the boundary that best separates or predicts the response by maximizing the margin between the data and the decision boundary. For regression, the goal is to fit a function that stays within the tolerance rnage around the true values while penalizing points that fall outside it.
+
+SVMs are computationally expensive on large datasets because they must evaluate relationships between every pair of training observations. To manage this, Principle Component Analysis (PCA) was applied first to reduce the numeric predictors to a smaller set of uncorrelated components. The plot showed that **7 principle components** captured 90% of the variance in the numeric predictors. This means the original numeric variables can be summarized into just 7 directions. The same PCA transformation learned from training data was applied to the test data, so I can be sure no information from the test set influenced the reduction.
+
+**Linear SVM** was fit using `LiblineaR` library rather than the standard `e1071` library. LiblineaR is specifically built for linear SVMs and uses a fundamentally faster optimization algorithm, making it better suited for this datasets size. The cost parameter, which controls how much the model is penalized for predictions outside the tolerance range, was tuned using 5-fold cross-validation across a range of values. The best cost found was **0.0322**. The linear SVM achieved a test RMSE of **\$96.67**, reducing error by \$143.33 (60%) over the Null Model.
+
+**Radial SVM** was fit using `e1071` with a radial basis function kernel. The radial kernel can model curved, nonlinear relationships that a linear boundary cannot capture. Both the cost and gamma parameters were tuned using 3-fold cross-validation. Gamma controls how far the influence of each training point reaches (small gamma meaning wider area of influence). The best parameters found were cost = **100** and gamma = **0.01**. The radial SVM achieved a test RMSE of **\$69.40**, reducing error by \$170.60 (71%) over the Null Model.
+
+The gap between linear (\$96.67) and radial (\$69.40) SVM confirms that the relationship between PCA components and healthcare spending is not purely linear, shown by the radial kernel's flexibility improve the test RMSE.
+
+## Conclusion
+```{r}
+results_q1 <- data.frame(
+  Model      = c("Null Model", "Linear Regression", 
+                 "Decision Tree", "Random Forest", "Linear SVM (PCA)", "Radial SVM (PCA)"),
+  Test_RMSE  = round(c(null_rmse, lm_rmse, 
+                       tree_rmse, rf_rmse, svm_linear_rmse, svm_radial_rmse), 2)
+)
+results_q1$vs_Null_RMSE <- round(results_q1$Test_RMSE - null_rmse, 2)
+print(results_q1)
+```
+The table above summarizes the test RMSE for all five models alongside the Null Model baseline. A lower RMSE means the model's predictions are close to the true healthcare spending values on average.
+
+All five models outperformed the Null Model baseline of \$240.00, confirming that the predictors in this dataset contain real and useful signal for predicting healthcare spending.
+
+**Random Forest was the strongest model**, achieving a test RMSE of \$61.65 showing a 74% reduction in error over the baseline. Its ability to capture nonlinear relationships and interactions between variables, combined with the mtry tuning that found 20 as the optimal predictor count per split, gave it a clear edge.
+
+**Radial SVM ranked second** at \$69.40, showing that the spending patterns in the PCA reduced space have meaningful nonlinear structure that a flexible kernel can take advantage of.
+
+**Linear Regression ranked third** at \$73.54, which is quite unexpected giving its simplicity. The high $R^2$ of 90.85% suggests the underlying relationships in this data are largely linear, which would also explain why adding complexity through SVMs or even trees does not drastically improve on a well fit linear model. Linear regression also had an advantage over the SVM models in that it used the full feature set including the categorical variables, while the SVMs only were given the 7 numeric PCA components.
+
+**The Decision Tree was the weakest model** at \$119.13, which isn't shocking. A single tree is inherently limited in the number of distinct predictions it can make. Its value is in interpretability, not accuracy.
+
+The comparison between models illustrates a core theme that more complex models do not always win. When the data has strong linear structure and informative categorical features, a well done linear regression model can outperform more sophisticated approaches applied to a reduced feature set.
+
+# Question 2. Predicting Car Ownership (Classification)
+
+## Null Model
+```{r}
+majority_class <- names(which.max(table(projectData.train$car)))
+null_class_pred <- rep(majority_class, nrow(projectData.test))
+
+null_class_error <- mean(null_class_pred != projectData.test$car)
+cat("Majority class:", majority_class, "\n")
+cat("Null Model Classification Error Rate:", round(null_class_error,4),"\n")
+```
+The Null Model for classification predicts the most common class for every household which in this case is No car ownership. On the test data this produced a classification error rate of **23.8%**, meaning it misclassified almost 1 in 4 households. This is the baseline every real model must beat.
+
+## Logistic Regression
+```{r}
+logit_model <- glm(car ~ .,
+                   data = projectData.train,
+                   family = binomial)
+summary(logit_model)
+
+logit_probs <- predict(logit_model,
+                       newdata = projectData.test,
+                       type = "response")
+
+# Decides based on 50% probability, testing different values but had little to no effect
+logit_pred <- ifelse(logit_probs > 0.50, "Yes", "No")
+logit_pred <- factor(logit_pred, levels = levels(projectData.test$car))
+
+logit_conf <- table(Predicted = logit_pred, Actual = projectData.test$car)
+logit_error <- mean(logit_pred != projectData.test$car)
+
+cat("Logistic Regression Confusion Matrix:\n")
+print(logit_conf)
+cat("Logistic Regression Classification Error Rate:", round(logit_error,4), "\n")
+cat("Logistic Regression Accuracy:", round(1-logit_error, 4), "\n")
+```
+ Logistic Regression predicts the probability that a household owns a car, then classifies it as "Yes" if that probability exceeds 50%. It achieved a classification error rate of **0.50%** and accuracy of **99.5%**, correctly predicting 1,990 of 2,000 test households.
+ 
+However, two warning comes up during the fitting process. The first one is that the algorithm did not fully converge, and some fitted probabilities were numerically 0 or 1. This is interpreted as "perfect separation" where some predictor combinations in this fictional dataset perfectly predict car ownership. As a result, the coefficient estimates and standard error in the summary are not usable but the predictions themselves still are highly accurate. In a real world application of a dataset, that kind of result would suggest further investigation is needed but with the dataset given being fictional, it is just noted and continued.
+
+The confusion matrix shows 1,516 correct "No" predictions and 474 correct "Yes" predictions, with only 10 households misclassified total. Compared to the Null Model, error was reduced by **23.3%**.
+
+## K-Nearest Neighbors (KNN)
+```{r}
+knn_numeric_cols <- sapply(projectData.train, is.numeric)
+train_knn <- projectData.train[,knn_numeric_cols]
+train_knn <- train_knn[, !names(train_knn) %in% c("X")]
+test_knn <- projectData.test[, knn_numeric_cols]
+test_knn <- test_knn[, !names(test_knn) %in% c("X")]
+
+# Scaled raining and testing data to eliminate outliers possibly scewing results.
+train_knn_scaled <- scale(train_knn)
+test_knn_scaled <- scale(test_knn,
+                         center = attr(train_knn_scaled, "scaled:center"),
+                         scale = attr(train_knn_scaled, "scaled:scale"))
+
+train_car <- projectData.train$car
+test_car <- projectData.test$car
+
+# Trains to find best k neighbors value
+set.seed(00432571)
+knn_tune <- train(
+  x = train_knn_scaled,
+  y = train_car,
+  method = "knn",
+  trControl = trainControl(method = "cv", number = 5),
+  tuneGrid = data.frame(k = c(3,5,7,11,15,21,31))
+)
+
+plot(knn_tune, main = "KNN: Cross-Validation Accuracy vs K")
+best_k <- knn_tune$bestTune$k
+cat("Best k from CV:", best_k,"\n")
+
+# Trains final model on best k value found
+knn_pred <- knn(train = train_knn_scaled,
+                test = test_knn_scaled,
+                cl = train_car,
+                k = best_k)
+
+knn_conf <- table(Predicted = knn_pred, Actual = test_car)
+knn_error <- mean(knn_pred != test_car)
+
+cat("KNN Confusion Matrix:\n")
+print(knn_conf)
+cat("KNN Classification Error Rate:", round(knn_error, 4), "\n")
+cat("KNN Accuracy:", round(1-knn_error, 4), "\n")
+```
+K-Nearest Neighbors classifies a household by looking at the K most similar households in the training data and predicting the most common class among them. Similarity is measured by distance across the numeric predictors, which were scaled before fitting so that a single variable won't dominate just because of its disproportionate units.
+
+The optimal K was foudn to be **3** via 5-fold cross-validation. This means each prediction is based on the 3 closest training households. The model achieved a classification error rate of **2.70%** and accuracy of **97.3%**. It was the weakest classified for Question 2, which makes sense since KNN relies entirely off numeric distances and doesn't have the ability to take advantage of the categorical variables such as floor type, wall material, and cooking fuel. Compared to the Null Model, error was reduced by **21.1%**.
+
+## Random Forest
+```{r}
+# Setup for multi threading for ranger library
+cl <- makePSOCKcluster(detectCores() -1)
+registerDoParallel(cl)
+
+p_class <- ncol(projectData.train) - 1
+mtry_vals2 <- seq(2, min(20, p_class), by = 2)
+
+#Multi threading for different mtry values to find best model
+oob_errors2 <- foreach(i = seq_along(mtry_vals2),
+                       .combine = c,
+                       .packages ="ranger") %dopar% 
+  {
+    rf_temp2 <- ranger(
+      car ~ .,
+      data = projectData.train,
+      mtry = mtry_vals2[i],
+      num.trees = 200,
+      num.threads = 1,
+      seed = 00432571,
+      classification = TRUE
+    )
+    rf_temp2$prediction.error
+  }
+
+stopCluster(cl)
+registerDoSEQ()
+
+plot(mtry_vals2, oob_errors2, type = "b",
+     xlab = "mtry",
+     ylab = "OOB Classification Error Rate",
+     main = "Tuning Random Forest (Classification): OOB Error vs mtry")
+
+best_mtry2 <- mtry_vals2[which.min(oob_errors2)]
+cat("Default sqrt(p) mtry would be:", round(sqrt(p_class)), "\n")
+cat("Best mtry from OOB search:", best_mtry2,"\n")
+
+#Trains final model based on best mtry value
+rf_class_model <- ranger(
+  car ~ .,
+  data = projectData.train,
+  mtry = best_mtry2,
+  num.trees = 500,
+  importance = "impurity",
+  num.threads = detectCores() - 1,
+  seed = 00432571,
+  classification = TRUE
+)
+
+# Calculates top 15 variables of most importance
+importance_vals2 <- rf_class_model$variable.importance
+barplot(sort(importance_vals2, decreasing = TRUE)[1:15],
+        las = 2,
+        main = "Variable Importance Car Ownership (Top 15)",
+        ylab = "Impurity Reduction",
+        cex.names = 0.75)
+
+rf_class_pred <- predict(rf_class_model, data = projectData.test)$predictions
+rf_class_conf <- table(Predicted = rf_class_pred, Actual = projectData.test$car)
+rf_class_error <- mean(rf_class_pred != projectData.test$car)
+
+cat("Random Forest Confusion Matrix:\n")
+print(rf_class_conf)
+cat("Random Forest Classification Error Rate:", round(rf_class_error,4),"\n")
+cat("Random Forest Accuracy:", round(1 - rf_class_error, 4), "\n")
+```
+The classification Random Forest was built using the same `ranger` library and parallel mtry tuning approach as in Question 1. The best mtry found was again **20**, and the final model used 500 trees. It achieved a classification error rate of **0.55%** and accuracy of **99.45%**, misclassifying only 11 of 2,000 test households.
+
+The variable importance plot shows which predictors most reduced impurity across all 500 trees. The top contributors were again the spending category variables (exp_07, exp_05, ...), consistent with what the decision tree also identified. Compared to the Null Model, error was reduced by **23.25%**.
+
+## Decision Tree (Classification)
+```{r}
+# Create inital decision tree model
+tree_class_model <- tree(car ~ ., data = projectData.train)
+summary(tree_class_model)
+plot(tree_class_model, main = "Full Classification Tree: Car Ownership")
+text(tree_class_model, pretty = 0)
+
+set.seed(00432571)
+cv_tree_class <- cv.tree(tree_class_model, FUN = prune.misclass)
+plot(cv_tree_class$size, cv_tree_class$dev, type = "b",
+     xlab = "Tree Size",
+     ylab = "CV Misclassification Error",
+     main = "CV for Pruning Classification Tree: Car Ownership")
+
+min_dev_class <- min(cv_tree_class$dev)
+threshold_class <- min_dev_class * 1.01
+good_sizes_class <- cv_tree_class$size[cv_tree_class$dev <= threshold_class]
+best_size_class <- min(good_sizes_class)
+
+cat("Minimum CV Error at size:", cv_tree_class$size[which.min(cv_tree_class$dev)], "\n")
+cat("Chosen size (simplest near-optimal):", best_size_class,"\n")
+
+pruned_tree_class <- prune.misclass(tree_class_model, best = best_size_class)
+
+# Since the pruned and non pruned tree are the same I'm leaving this out for redundancy reasons
+#plot(pruned_tree_class, main = "Pruned Classification Tree: Car Ownership")
+#text(pruned_tree_class, pretty = 0)
+
+tree_class_pred <- predict(pruned_tree_class,
+                           newdata = projectData.test,
+                           type = "class")
+tree_class_conf <- table(Predicted = tree_class_pred, Actual = projectData.test$car)
+tree_class_error <- mean(tree_class_pred != projectData.test$car)
+
+cat("Decision Tree Confusion Matrix:\n")
+print(tree_class_conf)
+cat("Decision Tree Classification Error Rate:", round(tree_class_error, 4), "\n")
+cat("Decision Tree Accuracy:", round(1 - tree_class_error, 4), "\n")
+```
+The classification tree used 4 variables, transport spending (exp_07), alcohol spending (exp_02), food spending (exp_01), and recreation spending (exp_09), making 9 total terminal nodes. Cross-validation with misclassification error (rather than deviance) confirmed 9 as the optimal size.
+
+The pruned tree (being the same size as the unpruned tree) achieved a classification error rate of **1.50%** and accuracy of **98.5%**. It sits in the middle of the pack, outperforming KNN but behind the combination (RF) and logistic methods. Its advantage is interpretability since the tree diagram shows exactly which spending thresholds lead to a "Yes" or "No" prediction, which no other model can offer as clearly. Compared to the Null Model, error was reduced by **22.3%**.
+
+## Support Vector Machine : SVM (Classification)
+```{r}
+# Sub-samples from training set to lower computation time when we are finding best cost and gamma, full training set is used during final model training.
+set.seed(00432571)
+svm_class_idx <- sample(1:nrow(projectData.train), 2000)
+svm_class_train <- projectData.train[svm_class_idx,]
+
+# Find best cost and gamma
+svm_class_tune <- tune(svm,
+                       car ~ .,
+                       data = svm_class_train,
+                       kernel = "radial",
+                       ranges = list(
+                         cost = c(1,10,100),
+                         gamma = c(0.01,0.1)
+                       ),
+                       tunecontrol = tune.control(sampling = "cross", cross = 3))
+
+cat("Best SVM cost:",  svm_class_tune$best.parameters$cost,  "\n")
+cat("Best SVM gamma:", svm_class_tune$best.parameters$gamma, "\n")
+
+# Train final model based on best cost and gamma parameters found
+svm_class_final <- svm(car ~ .,
+                       data   = projectData.train,
+                       kernel = "radial",
+                       cost   = svm_class_tune$best.parameters$cost,
+                       gamma  = svm_class_tune$best.parameters$gamma)
+
+svm_class_pred <- predict(svm_class_final, newdata = projectData.test)
+svm_class_conf <- table(Predicted = svm_class_pred, Actual = projectData.test$car)
+svm_class_error <- mean(svm_class_pred != projectData.test$car)
+
+cat("SVM Confusion Matrix:\n")
+print(svm_class_conf)
+cat("SVM Classification Error Rate:", round(svm_class_error, 4), "\n")
+cat("SVM Accuracy:", round(1 - svm_class_error, 4), "\n")
+```
+The radial SVM was tuned on a 2,000 row subsample of the training data to manage computation time, then the final model was fit on all 6,000 training rows using the best parameters found: cost = **100** and gamma = **0.01**.
+
+The SVM achieved a classification error rate of **0.10** and accuracy of **99.9%**, misclassifying only 2 of 2,000 test households. This was the best result of all models. The high cost parameter indicates the model allows very few margin violations, and fitting the training data very tightly.
+
+The confusion matrix confirms this with 1,523 households correctly predicted as not owning a car and 475 correctly predicted as owning one, and only 2 misclassified out of 2,000 total. Compared to the Null Model, error was reduced by **23.7%**.
+
+## Conclusion
+```{r}
+results_q2 <- data.frame(
+  Model = c(
+    "Null Model", 
+    "Logistic Regression", 
+    "KNN", 
+    "Decision Tree", 
+    "Random Forest", 
+    "SVM"),
+  
+  Error_Rate = round(c(
+    null_class_error, 
+    logit_error, 
+    knn_error, 
+    tree_class_error, 
+    rf_class_error, 
+    svm_class_error), 4),
+  
+  Accuracy = round(c(
+    1-null_class_error, 
+    1-logit_error, 
+    1-knn_error, 
+    1-tree_class_error, 
+    1-rf_class_error, 
+    1-svm_class_error), 4)
+)
+results_q2$vs_Null_Error <- round(results_q2$Error_Rate - null_class_error, 4)
+print(results_q2)
+```
+All five models substantially outperformed the Null Model baseline error rate of 23.8%, confirming that car ownership is highly predictable from household characteristics in this dataset.
+
+**SVM achieved the lowest error rate at 0.10%**, just barely beating Logistic Regression (0.50%) and Random Forest (0.55%). The Decision Tree was competitive at 1.50%, while KNN was the weakest at 2.70% which can be expected given it can't use categorical predictors.
+
+The overall accuracy across all models was remarkably high, which makes sense given the fictional nature of the data. Real world datasets rarely produce error rates this low across most methods. The clean separation between car owning and non car owning households suggests that spending patterns in this dataset were generated with consistent rules which made the classification task easier than it would be in real world applications.
+
+\newpage
+# Appendix: R Code
+All code used in this analysis is included below for reference.
+```{r ref.label=knitr::all_labels(), echo=TRUE, eval=FALSE}
+```

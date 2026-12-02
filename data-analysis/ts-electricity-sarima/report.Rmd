@@ -1,0 +1,219 @@
+---
+title: "Project #2: ARIMA and SARIMA Models for Monthly Electricity Production"
+author: "Kaden Landry"
+date: "2026-10-26"
+output: pdf_document
+---
+
+# Introduction
+
+For this project it used monthly electricity data from January 1985 to January 2018. The values are an index of how much electricity was produced each month in the US (the column is called IPG2211A2N). The file has 397 months of data.
+
+**Questions:**
+
+1. What does the trend and seasonal pattern look like?
+2. Is the series stationary, and if not, what makes it stationary?
+3. Does a SARIMA model forcast better than a regular ARIMA model?
+
+```{r, echo = FALSE, message = FALSE, warning = FALSE, results = 'hide'}
+library(TSA)
+library(tseries)
+library(forecast)
+```
+
+```{r, echo = FALSE}
+data <- read.csv("data/Electric_Production.csv")
+elec <- ts(data$IPG2211A2N, start = c(1985,1), frequency = 12)
+```
+
+# Summary Statistics
+
+```{r}
+summary(elec)
+sd(elec)
+```
+
+The index goes from about 55.3 to 129.4, with a mean of 88.9 and a median of 89.8. The mean and median are close, so that data is not very skewed. The standard deviation is about 15.4. The lowest value is May 1985 and the highest is the very last month, January 2018.
+
+# Plot of the data
+
+```{r, echo = FALSE}
+plot(elec, ylab = "Electricity Production Index", xlab = "Year", main = "Monthly Electricity Production (1985-2018)")
+```
+
+There is a clear upward trend from 1985 to about 2008. The yearly average goes from about 62 in 1985 to about 102 by 2007. After that the trend levels off and stays around 100 to 104. There is also a strong seasonal pattern that repeats every year. The swings also get bigger over time. The variance in the last five years is about double the first five years.
+
+```{r, echo = FALSE}
+boxplot(elec ~ cycle(elec), xlab = "Month", ylab = "Electricity Production Index", main = "Electricity Production by Month")
+```
+
+The boxplot shows two peaks each year. The biggest is in the winter (December to February) when people are heating their homes. The second is in the summer (July and August) from air conditioning. The low months are April, May, and October when the weather is mild (like when i'm currently making this report its mid 60's all day). Nothing looks like a huge outlier, but January 2018 is the highest value in the whole data set.
+
+# Stationarity Test
+
+The Augmented Dickey-Fuller test checks if the series has a unit root
+
+- **H0:** The series has a unit root (not stationary).
+- **H1:** The series is stationary
+
+```{r, warning = FALSE}
+adf.test(elec)
+```
+
+The test statistic is about -5.14 with a p-value of 0.01, so we reject H0. This is a little suprising since the plot clearly has a trend and seasonality. The ADF test includes a trend term, so it is really saying the series is stationary around a trend. It does not account for the seasonal pattern, so the mean still changes a lot from month to month. Because of this I still need to transform the data.
+
+First I took the log to even out the growing swings. Then I took a regular difference to remove the trend and a seasonal difference (lag 12) to remove the seasonal pattern.
+
+```{r, echo = FALSE}
+log_elec <- log(elec)
+stat_elec <- diff(diff(log_elec), lag = 12)
+plot(stat_elec, ylab = "Differenced Log(Index)", xlab = "Year", main = "Regular and Seasonal Difference of Log(Electricity")
+abline(h = 0, col = "red")
+```
+
+```{r, warning = FALSE}
+adf.test(stat_elec)
+```
+
+Now the series bounces around 0 with a fairly even spread. The ADF statistic is about -10.04 with a p-value of 0.01, so we reject H0 again. This time is matches the plot, so the differenced log series is stationary.
+
+# ACF and PACF
+
+**For the ARIMA models (regular difference only, d = 1)**
+
+```{r, echo = FALSE}
+reg_diff <- diff(log_elec)
+acf(as.numeric(reg_diff), lag.max = 36, main = "ACF of diff(log)")
+pacf(as.numeric(reg_diff), lag.max = 36, main = "PACF of diff(log)")
+```
+
+The ACF never cuts off. It moves in a wave that repeats every 6 lags, with big spikes at lag 6 (about 0.8) and lag 12 (about 0.9) that don't die out. This is the seasonal pattern still in the data. The PACF has big spikes at lag 1 to 4 and smaller ones after. Since neither plot has a clean cutoff, a mixed ARMA model fits better than a pure AR or pure MA.
+
+- **ARIMA(1,1,1):** Both plots tail off, so the simplest choice is p = 1 and q = 1.
+- **ARIMA(2,1,2):** The wave shape in the ACF is what an AR(2) model makes, and the two biggest PACF spikes are at lag 1, and 2, so p = 2. The ACF also has large spikes at lag 1 and 2 before the wave takes over, so q = 2.
+
+**For the SARIMA models (regular and seasonal difference, d = 1 and D = 1):**
+
+```{r}
+acf(as.numeric(stat_elec), lag.max = 36, main = "ACF")
+pacf(as.numeric(stat_elec), lag.max = 36, main = "PACF")
+```
+
+**Seasonal part:** The ACF has one big spike at lag 12 and nothing at lags 24 and 36, so it cuts off after 1 seasonal lag. The PACF spikes at 12, 24, 36 get smaller. That points to a seasonal MA(1), so **P = 0 and Q = 1**.
+
+**Regular part:** The ACF and PACF both have spikes at lags 1 and 2 and then mostly cuts off. That could be **MA(2)**, **AR(2)**, or **ARMA(1,1)**, so I tried all three.
+
+# Training and Testing Data
+
+I used everything up to January 2016 as training data and the last 24 months as test data. All models are fit on the log of the training data.
+
+```{r}
+train <- window(log_elec, end = c(2016,1))
+test <- window(elec, start = c(2016, 2))
+```
+
+# ARIMA and SARIMA Models
+
+```{r}
+arima111 <- arima(train, order = c(1,1,1))
+arima212 <- arima(train, order = c(2,1,2))
+sarima_ma <- arima(train, order = c(0,1,2), seasonal = list(order = c(0,1,1), period = 12))
+sarima_ar <- arima(train, order = c(2,1,0), seasonal = list(order = c(0,1,1), period = 12))
+sarima_arma <- arima(train, order = c(1,1,1), seasonal = list(order = c(0,1,1), period = 12))
+arima212
+sarima_arma
+```
+
+**ARIMA(2,1,2):** The AR terms are 0.98 and -0.88. Terms like this make the model cycle up and down, which is how it tries to copy the summer and winter peaks without any seasonal terms.
+
+**SARIMA(1,1,1)(0,1,1):**
+
+- **AR(1) = 0.52:** If production changed more than normal last month, it will likely change a little more than normal this month too.
+- **MA(1) = -0.93:** Most of last month's random shock gets canceled out this month.
+- **Seasonal MA(1) = -0.80:** Most of a surprise in one month gets canceled out in the same month next year.
+
+All three are significant since each one is many times bigger than its standard error.
+
+# Model Comparison and Forecast Accuracy
+
+To get MSE in the original units, I undid the log with `exp()`. The training fitted values are the one-step-ahead predictions (data minus residuals).
+
+```{r}
+models <- list(arima111, arima212, sarima_ma, sarima_ar, sarima_arma)
+model_names <- c("ARIMA(1,1,1)", "ARIMA(2,1,2)", "SARIMA(0,1,2)(0,1,1)", "SARIMA(2,1,0)(0,1,1)", "SARIMA(1,1,1)(0,1,1)")
+results <- t(sapply(models, function(m) {
+  m$x <- train
+  train_fit <- exp(train - residuals(m))
+  test_pred <- exp(forecast(m, h = 24)$mean)
+  c(AIC = AIC(m), BIC = BIC(m), Train_MSE = mean((exp(train) - train_fit)^2), Test_MSE = mean((test - test_pred)^2))
+}))
+data.frame(Model = model_names, round(results, 2))
+```
+
+All three SARIMA models beat both ARIMA models by a lot. **SARIMA(1,1,1)(0,1,1)** is the best on all four measures. Test MSE is higher than training MSE for every model, which is expected since the test set predicts up to 2 years out instead of 1 month. The final model's test MSE of 16.94 means it's off by about 4.1 points a month. ARIMA(2,1,2) is off by about 8.3, and ARIMA(1,1,1) basically predicts a flat line.
+
+# Forcasting Plots
+
+Training data is black dots, fitted values are a blue dashed line, test data is green triangles, the forecast is red circles, and the 95% interval is red dotted lines. The gray line is where training ends. The plots start 2010 so the details are easy to see.
+
+```{r}
+plot_forecast <- function(model, title){
+  model$x <- train
+  fc <- forecast(model, h = 24, level = 95)
+  fit <- exp(train - residuals(model))
+  plot(exp(train), type = "o", pch = 20, xlim = c(2010, 2018.1), ylim = c(70,150), ylab = "Electricity Production Index", xlab = "Year", main = title)
+  lines(fit, col = "blue", lty = 2)
+  lines(test, type = "o", col = "darkgreen")
+  lines(exp(fc$mean), type = "o", col = "red")
+  lines(exp(fc$upper), col = "red", lty = 3)
+  lines(exp(fc$lower), col = "red", lty = 3)
+  abline(v = 2016 + 1/24, col = "gray")
+  legend("topleft", legend = c("Training", "Fitted", "Testing", "Forecast", "95% Interval"),
+         col = c("black", "blue", "darkgreen", "red", "red"), lty = c(1, 2, 1, 1, 3))
+}
+plot_forecast(arima212, "ARIMA(2,1,2) Forecast")
+plot_forecast(sarima_arma, "SARIMA(1,1,1)(0,1,1) Forecast")
+```
+
+**ARIMA(2,1,2):** The forecast starts out okay, but its swings shrink and drift out of line with the real seasons. By late 2017 it predicts peaks where the data has dips. The interval is also wide, about 30 to 40 points.
+
+**SARIMA(1,1,1)(0,1,1):** The fitted values sit right on the training data, and the forecast follows the real peaks for both years. 21 of the 24 test months fall inside the interval. The biggest misses are February 2017 and January 2018, both winter months where weather plays a big role.
+
+# Model Assumptions and Diagnostics
+
+All of these models assume the differenced series is stationary and the residuals are white noise (mean 0, constant variance, no autocorrelation, and roughly normal). To check this I plotted the residuals and their ACF, and ran the Ljung-Box test at lag 24.
+
+- **H0:** The residuals have no autocorrelation
+- **H1:** The residuals do have autocorrelation
+
+```{r, echo = FALSE, fig.height = 8}
+par(mfrow = c(5,2), mar = c(2,4,3,1))
+for (i in 1:5){
+  res <- residuals(models[[i]])
+  plot(res,ylab = "Residuals", main = model_names[i])
+  abline(h = 0, col = "red")
+  acf(as.numeric(res), lag.max = 36, main = "Residual ACF")
+}
+par(mfrow = c(1,1))
+```
+
+```{r}
+lb_p <- sapply(models, function(m) Box.test(residuals(m), lag = 24, type = "Ljung", fitdf = length(coef(m)))$p.value)
+data.frame(Model = model_names, LjungBox_p = round(lb_p, 5))
+```
+
+Both ARIMA models still have the seasonal pattern in their residuals, with big ACF spikes at lag 12, 24, and 36. The SARIMA models remove those spikes, but the MA(2) and AR(2) versions still leave small spikes at the short lags. The final SARIMA model is the closest to white noise. Its residuals bounce around 0 with no pattern, and only a couple of small ACF spikes cross the blue lines. Its Ljung-Box p-value is just under 0.05, so there is a little leftover correlation, but nothing of concern. There is one big outlier around January 2006 (a very warm January).
+
+# Conclusion
+
+Electricity Production went up from 1985 to about 2008 and then leveled off. It has two peaks a year, a big one in the winter for heating and a smaller one in the summer for AC. After a log, a regular difference, and a seasonal difference, the series was stationary. All model orders were picked from the ACF and PACF.
+
+The best model is **SARIMA(1,1,1)(0,1,1)**. It had the best AIC, BIC, and test MSE (16.94, about 4 times better than the best ARIMA). Its residuals were also the closest to white noise. The regular ARIMA models can't handle the 12-month pattern, so they leave it in the residuals and drift when forecasting.
+
+**Limitations:**
+- The model doesn't use outside data like temperature, which is why it misses unusually cold or warm winters.
+- The test set is only 24 months, so the results could change with a different split
+
+# Disclaimer
+
+Claude Opus 5.5 (Anthropic) was used as a support tool for this project, such as finding proper syntax for the code when errors arise, graph additions like legends. All outputs from the model were analyzed, interpreted and written by myself
